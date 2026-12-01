@@ -106,13 +106,28 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 SCRIPT = """
 import asyncio, json, main
 plain = asyncio.run(main.text_with_mentions("Hola\\nmundo", None, "19:x"))
-card = asyncio.run(main.text_with_mentions(%r, None, "19:x"))
-att = card.attachments[0]
-print(json.dumps({"plain": plain, "type": att.content_type, "body": [b["type"] for b in att.content["body"]]}))
+msg = asyncio.run(main.text_with_mentions(%r, None, "19:x"))
+att = msg.card.attachments[0]
+
+sent = []
+async def fake_send(conversation_id, content, **kwargs):
+    if not isinstance(content, str) and rejects:
+        raise RuntimeError("BadRequest")
+    sent.append((conversation_id, content if isinstance(content, str) else "card", kwargs))
+main.app.send = fake_send
+rejects = False
+asyncio.run(main.send_content("19:x", msg))
+rejects = True
+asyncio.run(main.send_content("19:y", msg, service_url="https://s/"))
+asyncio.run(main.send_content("19:z", "texto"))
+print(json.dumps({
+    "plain": plain, "type": att.content_type, "body": [b["type"] for b in att.content["body"]],
+    "sent": [[c, t[:20], k] for c, t, k in sent],
+}))
 """ % TABLE
 
 
-def test_main_sends_tables_as_card_and_plain_text_unchanged():
+def test_main_sends_tables_as_card_with_text_fallback():
     env = {
         k: v for k, v in os.environ.items()
         if not k.startswith(("TEAMS_", "AGENT_", "KEY_VAULT", "ADMIN_", "CLIENT_", "TENANT_"))
@@ -127,4 +142,10 @@ def test_main_sends_tables_as_card_and_plain_text_unchanged():
         "plain": "Hola\n\nmundo",
         "type": "application/vnd.microsoft.card.adaptive",
         "body": ["TextBlock", "Table", "TextBlock"],
+        "sent": [
+            ["19:x", "card", {}],
+            # Teams rechazó la tarjeta: se reenvía el texto con la tabla monoespaciada.
+            ["19:y", "Resumen de leads:\n\n`", {"service_url": "https://s/"}],
+            ["19:z", "texto", {}],
+        ],
     }

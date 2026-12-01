@@ -348,7 +348,7 @@ async def teams_publish(request: Request):
                 destino,
                 correlation_id
             )
-            await app.send(
+            await send_content(
                 channel.conversation_id,
                 await text_with_mentions(mensaje, menciones, channel.conversation_id)
             )
@@ -452,7 +452,7 @@ async def teams_publish_direct(request: Request):
 
     try:
         area, channel = await area_service.resolve_direct_publish(destino, str(caller_oid))
-        await app.send(
+        await send_content(
             channel.conversation_id,
             await text_with_mentions(mensaje, body.get("menciones"), channel.conversation_id),
         )
@@ -552,18 +552,39 @@ def mention_activity(text: str, members: list[TeamMember]) -> MessageActivityInp
     return activity
 
 
+@dataclasses.dataclass
+class TableMessage:
+    """Tarjeta con tablas y su respaldo en texto por si Teams la rechaza."""
+    card: MessageActivityInput
+    fallback: object  # str o MessageActivityInput
+
+
 def table_message(text: str, members: list[TeamMember] | None = None):
     """Mensaje con tablas Markdown: tarjeta adaptable con texto y tablas en
     orden. Si la tarjeta es demasiado grande para Teams, texto con las tablas
     en bloque monoespaciado."""
     members = members or []
+    fallback_text = text_with_monospace_tables(text)
+    fallback = mention_activity(fallback_text, members) if members else fallback_text
     card = table_card(apply_mentions(text, members) if members else text, mention_entities(members))
     if card_fits(card):
-        logger.info("Mensaje con tabla enviado como tarjeta adaptable")
-        return card_message(card)
+        return TableMessage(card_message(card), fallback)
     logger.warning("Tarjeta con tabla demasiado grande; se envía como texto monoespaciado")
-    fallback = text_with_monospace_tables(text)
-    return mention_activity(fallback, members) if members else fallback
+    return fallback
+
+
+async def send_content(conversation_id: str, content, **kwargs):
+    """Envía texto o actividad. Una tarjeta con tablas que Teams rechaza se
+    reenvía como texto con las tablas en bloque monoespaciado."""
+    if not isinstance(content, TableMessage):
+        return await app.send(conversation_id, content, **kwargs)
+    try:
+        sent = await app.send(conversation_id, content.card, **kwargs)
+    except Exception:
+        logger.warning("Teams rechazó la tarjeta con tabla; se reenvía como texto", exc_info=True)
+        return await app.send(conversation_id, content.fallback, **kwargs)
+    logger.info("Mensaje con tabla enviado como tarjeta adaptable")
+    return sent
 
 
 async def create_personal_chat(member: TeamMember, tenant_id: str) -> tuple[str, str]:
@@ -670,7 +691,7 @@ async def teams_direct_message(request: Request):
         conversation_id, service_url, oid, name = await resolve_personal_chat(scope, identifier)
         note = await _sender_note(scope)
         content = table_message(f"{note}\n\n{mensaje}") if has_table(mensaje) else f"{note}\n\n{teams_text(mensaje)}"
-        await app.send(conversation_id, content, service_url=service_url)
+        await send_content(conversation_id, content, service_url=service_url)
     except InvalidIdentifier as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})
     except RequestDenied as exc:
@@ -877,7 +898,7 @@ async def teams_callback(request: Request):
     )
 
     try:
-        await app.send(
+        await send_content(
             correlation.conversation_id,
             activity
         )
