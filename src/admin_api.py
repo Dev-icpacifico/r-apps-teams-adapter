@@ -8,7 +8,6 @@ mensajes que el bot publicó en un canal.
 
 import logging
 
-import httpx
 from azure.core.exceptions import AzureError
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -394,8 +393,13 @@ def build_admin_router(
             return JSONResponse(status_code=503, content={"error": "Eliminación de mensajes no disponible"})
         try:
             await delete_message(ref.conversation_id, ref.message_id, channel.service_url)
-        except httpx.HTTPStatusError as exc:
-            status = exc.response.status_code
+        except Exception as exc:  # noqa: BLE001
+            # El SDK de Teams usa httpx2: se lee el estado de cualquier error
+            # HTTP con respuesta, sin depender de la librería que lo lanza.
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if not isinstance(status, int):
+                logger.error("Error borrando un mensaje | mensaje=%s | %s", ref.message_id, type(exc).__name__)
+                return JSONResponse(status_code=502, content={"error": "No fue posible contactar a Teams", **target})
             logger.warning(
                 "Teams rechazó borrar un mensaje | canal=%s | mensaje=%s | http=%s",
                 channel.channel_name, ref.message_id, status,
@@ -411,9 +415,6 @@ def build_admin_router(
                     content={"error": "Teams rechazó el borrado: sólo se pueden borrar mensajes enviados por este bot", **target},
                 )
             return JSONResponse(status_code=502, content={"error": f"Teams respondió {status}", **target})
-        except Exception as exc:  # noqa: BLE001
-            logger.error("Error borrando un mensaje | mensaje=%s | %s", ref.message_id, type(exc).__name__)
-            return JSONResponse(status_code=502, content={"error": "No fue posible contactar a Teams", **target})
         logger.info(
             "Mensaje eliminado | equipo=%s | canal=%s | mensaje=%s | raiz=%s | por=%s",
             channel.team_name, channel.channel_name, ref.message_id, ref.parent_message_id, who.actor,

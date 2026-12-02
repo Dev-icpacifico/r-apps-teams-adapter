@@ -117,6 +117,33 @@ def test_unknown_channel_is_not_deleted():
     assert deleter.calls == []
 
 
+class SdkStatusError(Exception):
+    """Como httpx2.HTTPStatusError, que usa el SDK de Teams."""
+
+    def __init__(self, status):
+        super().__init__(status)
+        self.response = type("R", (), {"status_code": status})()
+
+
+class SdkDeleter(Deleter):
+    async def __call__(self, conversation_id, activity_id, service_url):
+        raise SdkStatusError(404)
+
+
+class BrokenDeleter(Deleter):
+    async def __call__(self, conversation_id, activity_id, service_url):
+        raise ConnectionError("sin red")
+
+
+def test_sdk_http_errors_are_read_by_status():
+    assert post(client(SdkDeleter()), {"link": ROOT_LINK}).status_code == 404
+
+
+def test_network_errors_are_502():
+    response = post(client(BrokenDeleter()), {"link": ROOT_LINK})
+    assert response.status_code == 502 and "contactar" in response.json()["error"]
+
+
 def test_bad_link_is_400():
     assert post(client(Deleter()), {"link": "https://teams.microsoft.com/l/x"}).status_code == 400
 
