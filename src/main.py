@@ -42,6 +42,7 @@ from config import Settings
 from graph_groups import DenyAllGroups, GraphGroupChecker
 from stores import AreaStore, CorrelationStore, KnownChannelStore
 from pdf_render import PdfContentError, render_pdf, safe_filename
+from table_cards import card_fits, has_table, table_card, text_with_monospace_tables
 from typing_indicator import send_typing
 from file_transfer import (
     FILE_CONSENT_TYPE,
@@ -60,6 +61,7 @@ from teams_people import (
     TeamMember,
     CHANNEL_MENTION_WORDS,
     apply_mentions,
+    mention_entities,
     normalize_identifier,
     parse_identifiers,
     teams_text,
@@ -357,7 +359,7 @@ async def teams_publish(request: Request):
                 destino,
                 correlation_id
             )
-            sent = await app.send(
+            sent = await send_content(
                 channel.conversation_id,
                 await text_with_mentions(mensaje, menciones, channel.conversation_id)
             )
@@ -463,7 +465,7 @@ async def teams_publish_direct(request: Request):
 
     try:
         area, channel = await area_service.resolve_direct_publish(destino, str(caller_oid))
-        sent = await app.send(
+        sent = await send_content(
             channel.conversation_id,
             await text_with_mentions(mensaje, body.get("menciones"), channel.conversation_id),
         )
@@ -526,8 +528,8 @@ async def text_with_mentions(text: str, menciones, conversation_id: str):
     ``<at>Nombre</at>`` y sus entidades. Sólo se puede mencionar a miembros
     del equipo del canal de destino. Teams no permite que un bot mencione un
     canal ni a todo el equipo: «canal» se ignora y se publica sin mención
-    (decisión del usuario, 19/11)."""
-    text = teams_text(text)
+    (decisión del usuario, 19/11). Si el texto trae una tabla Markdown se
+    envía como tarjeta adaptable (decisión del usuario, 01/12)."""
     tokens = menciones if isinstance(menciones, list) else str(menciones or "").replace(";", ",").split(",")
     tokens = [str(t).strip() for t in tokens if str(t).strip()]
     ignored = [t for t in tokens if t.lower().lstrip("@") in CHANNEL_MENTION_WORDS]
@@ -538,7 +540,7 @@ async def text_with_mentions(text: str, menciones, conversation_id: str):
     except InvalidIdentifier as exc:
         raise MentionError(400, str(exc)) from exc
     if not identifiers:
-        return text
+        return table_message(text) if has_table(text) else teams_text(text)
     if area_service is None:
         raise MentionError(400, "Las menciones requieren el modo multiagente por áreas")
     teams = await area_service.team_of_conversation(conversation_id)
@@ -550,11 +552,52 @@ async def text_with_mentions(text: str, menciones, conversation_id: str):
         raise MentionError(
             422, "Estas personas no son miembros del equipo del canal: " + ", ".join(exc.identifiers)
         ) from exc
+    logger.info("Mensaje con menciones | personas=%s", len(members))
+    if has_table(text):
+        return table_message(text, members)
+    return mention_activity(teams_text(text), members)
+
+
+def mention_activity(text: str, members: list[TeamMember]) -> MessageActivityInput:
     activity = MessageActivityInput(text=apply_mentions(text, members))
     for m in members:
         activity.add_mention(Account(id=m.teams_id, name=m.name), text=m.name, add_text=False)
-    logger.info("Mensaje con menciones | personas=%s", len(members))
     return activity
+
+
+@dataclasses.dataclass
+class TableMessage:
+    """Tarjeta con tablas y su respaldo en texto por si Teams la rechaza."""
+    card: MessageActivityInput
+    fallback: object  # str o MessageActivityInput
+
+
+def table_message(text: str, members: list[TeamMember] | None = None):
+    """Mensaje con tablas Markdown: tarjeta adaptable con texto y tablas en
+    orden. Si la tarjeta es demasiado grande para Teams, texto con las tablas
+    en bloque monoespaciado."""
+    members = members or []
+    fallback_text = text_with_monospace_tables(text)
+    fallback = mention_activity(fallback_text, members) if members else fallback_text
+    card = table_card(apply_mentions(text, members) if members else text, mention_entities(members))
+    if card_fits(card):
+        return TableMessage(card_message(card), fallback)
+    logger.warning("Tarjeta con tabla demasiado grande; se envía como texto monoespaciado")
+    return fallback
+
+
+async def send_content(conversation_id: str, content, **kwargs):
+    """Envía texto o actividad. Una tarjeta con tablas que Teams rechaza se
+    reenvía como texto con las tablas en bloque monoespaciado."""
+    if not isinstance(content, TableMessage):
+        return await app.send(conversation_id, content, **kwargs)
+    try:
+        sent = await app.send(conversation_id, content.card, **kwargs)
+    except Exception:
+        logger.warning("Teams rechazó la tarjeta con tabla; se reenvía como texto", exc_info=True)
+        return await app.send(conversation_id, content.fallback, **kwargs)
+    logger.info("Mensaje con tabla enviado como tarjeta adaptable")
+    return sent
 
 
 async def create_personal_chat(member: TeamMember, tenant_id: str) -> tuple[str, str]:
@@ -659,8 +702,9 @@ async def teams_direct_message(request: Request):
             body.get("correlation_id") or None, str(body.get("caller_oid") or ""), str(body.get("agente") or "")
         )
         conversation_id, service_url, oid, name = await resolve_personal_chat(scope, identifier)
-        mensaje = teams_text(mensaje)
-        await app.send(conversation_id, f"{await _sender_note(scope)}\n\n{mensaje}", service_url=service_url)
+        note = await _sender_note(scope)
+        content = table_message(f"{note}\n\n{mensaje}") if has_table(mensaje) else f"{note}\n\n{teams_text(mensaje)}"
+        await send_content(conversation_id, content, service_url=service_url)
     except InvalidIdentifier as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})
     except RequestDenied as exc:
@@ -867,7 +911,7 @@ async def teams_callback(request: Request):
     )
 
     try:
-        sent = await app.send(
+        sent = await send_content(
             correlation.conversation_id,
             activity
         )
