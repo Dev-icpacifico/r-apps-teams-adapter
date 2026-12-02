@@ -2,11 +2,13 @@
 
 Pensado para la aplicación interna que gestiona grupos de Entra ID:
 lista canales donde está el bot, crea o modifica áreas y las habilita o
-deshabilita. No borra áreas para conservar el historial.
+deshabilita. No borra áreas para conservar el historial. También elimina
+mensajes que el bot publicó en un canal.
 """
 
 import logging
 
+import httpx
 from azure.core.exceptions import AzureError
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
@@ -16,6 +18,7 @@ from admin_auth import AdminAuthError, AdminPrincipal, EntraAdminValidator
 from area_service import AreaService, RequestDenied
 from areas import AGENT_ALIAS_PATTERN, ALIAS_PATTERN, AREA_ID_PATTERN, AreaValidationError
 from channel_sync import ChannelSync, group_by_team
+from message_links import MessageRefError, message_ref_from_body
 
 MAX_BODY_BYTES = 64 * 1024
 
@@ -46,8 +49,11 @@ def build_admin_router(
     validator: EntraAdminValidator,
     channel_sync: ChannelSync | None = None,
     notify=None,
+    delete_message=None,
 ) -> APIRouter:
-    """notify: corrutina (conversation_id, texto) para avisar en Teams."""
+    """notify: corrutina (conversation_id, texto) para avisar en Teams.
+    delete_message: corrutina (conversation_id, activity_id, service_url) que
+    borra un mensaje del bot."""
     router = APIRouter(prefix="/api/admin", route_class=StorageSafeRoute)
 
     async def principal(request: Request) -> AdminPrincipal | JSONResponse:
@@ -350,5 +356,68 @@ def build_admin_router(
                 for c in sorted(channels, key=lambda c: (c.team_name, c.channel_name))
             ]
         }
+
+    @router.post("/messages/delete")
+    async def delete_channel_message(request: Request):
+        """Borra un mensaje que el bot publicó en un canal donde está instalado.
+
+        Cuerpo: {"link": "<vínculo copiado en Teams>"} o {"channelId", "messageId",
+        "parentMessageId"?}. Con "dryRun": true sólo identifica el mensaje.
+        """
+        who = await principal(request)
+        if isinstance(who, JSONResponse):
+            return who
+        body = await read_json(request)
+        if isinstance(body, JSONResponse):
+            return body
+        try:
+            ref = message_ref_from_body(body)
+        except MessageRefError as exc:
+            return JSONResponse(status_code=400, content={"error": str(exc)})
+        channel = next(
+            (c for c in await service.channels.list_channels() if c.conversation_id == ref.channel_id),
+            None,
+        )
+        if channel is None:
+            return JSONResponse(
+                status_code=404,
+                content={"error": "Canal desconocido para el bot: sólo se borran mensajes de canales con la app"},
+            )
+        target = {
+            **ref.to_public_dict(),
+            "teamName": channel.team_name,
+            "channelName": channel.channel_name,
+        }
+        if body.get("dryRun") is True:
+            return {**target, "deleted": False, "dryRun": True}
+        if delete_message is None:
+            return JSONResponse(status_code=503, content={"error": "Eliminación de mensajes no disponible"})
+        try:
+            await delete_message(ref.conversation_id, ref.message_id, channel.service_url)
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            logger.warning(
+                "Teams rechazó borrar un mensaje | canal=%s | mensaje=%s | http=%s",
+                channel.channel_name, ref.message_id, status,
+            )
+            if status == 404:
+                return JSONResponse(
+                    status_code=404,
+                    content={"error": "Teams no encontró el mensaje (ya borrado o ID incorrecto)", **target},
+                )
+            if status in (401, 403):
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": "Teams rechazó el borrado: sólo se pueden borrar mensajes enviados por este bot", **target},
+                )
+            return JSONResponse(status_code=502, content={"error": f"Teams respondió {status}", **target})
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Error borrando un mensaje | mensaje=%s | %s", ref.message_id, type(exc).__name__)
+            return JSONResponse(status_code=502, content={"error": "No fue posible contactar a Teams", **target})
+        logger.info(
+            "Mensaje eliminado | equipo=%s | canal=%s | mensaje=%s | raiz=%s | por=%s",
+            channel.team_name, channel.channel_name, ref.message_id, ref.parent_message_id, who.actor,
+        )
+        return {**target, "deleted": True}
 
     return router

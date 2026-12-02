@@ -126,8 +126,18 @@ Disponible sólo en modo áreas. Requiere `Authorization: Bearer <token de Entra
 | GET | `/api/admin/agents` | Catálogo de agentes y áreas que usan cada uno |
 | GET · PUT · DELETE | `/api/admin/agents/{alias}` | Detalle, alta o actualización (valida el token en Key Vault), o baja de un agente que ninguna área usa |
 | POST | `/api/admin/areas/{id}/disable` · `/enable` | Deshabilita o habilita (no se borran áreas) |
+| POST | `/api/admin/messages/delete` | Borra un mensaje que el bot envió a un canal (ver abajo) |
 
 Las ediciones parciales validan el área completa con las mismas reglas que el `PUT`. Al quitar un canal también se quita de `directPublish`; al quitar el agente predeterminado se limpia `defaultAgent`.
+
+### Eliminar mensajes del bot
+
+Teams sólo permite borrar un mensaje de un bot al propio bot: ni los propietarios del equipo pueden hacerlo desde el cliente. `POST /api/admin/messages/delete` recibe el vínculo del mensaje (`{"link": "https://teams.microsoft.com/l/message/…"}`, copiado con «…» → «Copiar vínculo») o sus IDs (`{"channelId": "19:…", "messageId": "…", "parentMessageId"?: "…"}`) y lo borra con la API del bot. Con `"dryRun": true` sólo identifica equipo, canal y tipo (publicación o respuesta) sin borrar.
+
+- Sólo actúa en canales conocidos por el bot (404 si no); Teams rechaza con 403 los mensajes que no envió el bot.
+- Cada borrado queda en el log con equipo, canal, mensaje y administrador. No se puede deshacer.
+- Las publicaciones, publicaciones directas y respuestas registran en el log `canal`/`conversacion` y `mensaje_id`, de modo que pueden borrarse aunque el administrador no sea miembro del equipo.
+- En el script: `Remove-AgentesMensaje -Enlace <vínculo>` (pide confirmación; `-Simular` sólo identifica).
 
 ### Descubrimiento de equipos y canales
 

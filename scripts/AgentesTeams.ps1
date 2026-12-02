@@ -36,6 +36,14 @@
         Set-AgentesSolicitud -Id <SOL-…> -Estado aprobada|rechazada|aplicada [-Comentario <texto>]
                                                               Marca el resultado y avisa en el hilo.
                                                               No aplica cambios ni asigna grupos.
+        Remove-AgentesMensaje -Enlace <vínculos> [-Simular] [-Confirm:$false]
+        Remove-AgentesMensaje -Canal <ID 19:…> -MensajeId <id> [-MensajeRaiz <id>]
+                                                              Borra mensajes que el bot publicó en un canal
+                                                              (Teams sólo deja borrarlos al propio bot).
+                                                              El vínculo se copia en Teams: «…» → «Copiar vínculo».
+                                                              Los mensajes enviados desde esta versión registran
+                                                              canal y mensaje_id en los logs del adaptador.
+                                                              El borrado no se puede deshacer.
 
     Los grupos se pueden indicar por nombre (r-grpAg-Meta); el script busca su
     Object ID en Entra. Variables opcionales: AGENTES_TEAMS_URL y
@@ -353,4 +361,36 @@ function Set-AgentesSolicitud {
     )
     $r = Invoke-Agentes POST "/api/admin/requests/$Id/review" @{ status = $Estado; comment = $Comentario }
     "Solicitud $($r.id): $($r.status)." + $(if ($r.notified) { ' Aviso enviado en el hilo de Teams.' } else { ' No se pudo avisar en Teams.' })
+}
+
+function Remove-AgentesMensaje {
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High', DefaultParameterSetName = 'Enlace')]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'Enlace', ValueFromPipeline)][string[]]$Enlace,
+        [Parameter(Mandatory, ParameterSetName = 'Id')][string]$Canal,
+        [Parameter(Mandatory, ParameterSetName = 'Id')][string]$MensajeId,
+        [Parameter(ParameterSetName = 'Id')][string]$MensajeRaiz = '',
+        [switch]$Simular
+    )
+    process {
+        $cuerpos = if ($PSCmdlet.ParameterSetName -eq 'Enlace') {
+            $Enlace | ForEach-Object { @{ link = $_ } }
+        } else {
+            , @{ channelId = $Canal; messageId = $MensajeId; parentMessageId = $MensajeRaiz }
+        }
+        foreach ($cuerpo in $cuerpos) {
+            # Primero identifica el mensaje sin borrarlo, para mostrar equipo y canal al confirmar.
+            $info = Invoke-Agentes POST '/api/admin/messages/delete' ($cuerpo + @{ dryRun = $true })
+            $tipo = if ($info.isReply) { "respuesta del hilo $($info.parentMessageId)" } else { 'publicación' }
+            $destino = "$($info.teamName) / $($info.channelName): mensaje $($info.messageId) ($tipo)"
+            if ($Simular) { "Simulación: se borraría $destino"; continue }
+            if (-not $PSCmdlet.ShouldProcess($destino, 'Borrar mensaje del bot (no se puede deshacer)')) { continue }
+            try {
+                $r = Invoke-Agentes POST '/api/admin/messages/delete' $cuerpo
+                "Borrado: $destino"
+            } catch {
+                Write-Warning "No se borró $destino. $($_.Exception.Message)"
+            }
+        }
+    }
 }

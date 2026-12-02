@@ -207,6 +207,11 @@ if settings.areas_enabled:
             ),
             channel_sync,
             notify=lambda conversation_id, text: app.send(conversation_id, text),
+            delete_message=lambda conversation_id, activity_id, service_url: (
+                app.api.conversations.activities(conversation_id).delete(
+                    activity_id, service_url=service_url or None
+                )
+            ),
         )
     )
 
@@ -285,6 +290,12 @@ async def legacy_publish_to_teams(
     )
 
 
+def sent_id(sent) -> str:
+    """ID del mensaje enviado, para registrarlo y poder borrarlo después
+    (POST /api/admin/messages/delete)."""
+    return str(getattr(sent, "id", "") or "")
+
+
 def get_channel_conversation_id(
     conversation_id: str
 ) -> str:
@@ -346,14 +357,16 @@ async def teams_publish(request: Request):
                 destino,
                 correlation_id
             )
-            await app.send(
+            sent = await app.send(
                 channel.conversation_id,
                 await text_with_mentions(mensaje, menciones, channel.conversation_id)
             )
             logger.info(
-                "Mensaje publicado en Teams | area=%s | alias=%s",
+                "Mensaje publicado en Teams | area=%s | alias=%s | canal=%s | mensaje_id=%s",
                 area.id,
-                channel.alias
+                channel.alias,
+                channel.conversation_id,
+                sent_id(sent)
             )
         else:
             await legacy_publish_to_teams(
@@ -450,7 +463,7 @@ async def teams_publish_direct(request: Request):
 
     try:
         area, channel = await area_service.resolve_direct_publish(destino, str(caller_oid))
-        await app.send(
+        sent = await app.send(
             channel.conversation_id,
             await text_with_mentions(mensaje, body.get("menciones"), channel.conversation_id),
         )
@@ -471,8 +484,8 @@ async def teams_publish_direct(request: Request):
         return JSONResponse(status_code=502, content={"error": "No fue posible publicar en Teams"})
 
     logger.info(
-        "Publicación directa | area=%s | alias=%s | publicador_oid=%s",
-        area.id, channel.alias, str(caller_oid).lower(),
+        "Publicación directa | area=%s | alias=%s | publicador_oid=%s | canal=%s | mensaje_id=%s",
+        area.id, channel.alias, str(caller_oid).lower(), channel.conversation_id, sent_id(sent),
     )
     return {"status": "sent", "destination": channel.alias}
 
@@ -854,7 +867,7 @@ async def teams_callback(request: Request):
     )
 
     try:
-        await app.send(
+        sent = await app.send(
             correlation.conversation_id,
             activity
         )
@@ -873,8 +886,10 @@ async def teams_callback(request: Request):
         )
 
     logger.info(
-        "Respuesta enviada a Teams | correlation_id=%s",
-        correlation_id
+        "Respuesta enviada a Teams | correlation_id=%s | conversacion=%s | mensaje_id=%s",
+        correlation_id,
+        correlation.conversation_id,
+        sent_id(sent)
     )
 
     try:
