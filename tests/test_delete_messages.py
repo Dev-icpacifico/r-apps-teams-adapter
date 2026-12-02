@@ -144,6 +144,30 @@ def test_network_errors_are_502():
     assert response.status_code == 502 and "contactar" in response.json()["error"]
 
 
+@pytest.mark.parametrize(
+    "exc, status",
+    [
+        (SdkStatusError(404), 404),
+        (RuntimeError("Client error '403 Forbidden' for url 'https://smba/x'"), 403),
+        (ConnectionError("sin red"), None),
+    ],
+)
+def test_http_status_extraction(exc, status):
+    from admin_api import http_status
+    assert http_status(exc) == status
+
+
+def test_wrapped_error_uses_its_cause():
+    from admin_api import http_status
+    try:
+        try:
+            raise SdkStatusError(404)
+        except SdkStatusError as inner:
+            raise RuntimeError("envuelto") from inner
+    except RuntimeError as outer:
+        assert http_status(outer) == 404
+
+
 def test_bad_link_is_400():
     assert post(client(Deleter()), {"link": "https://teams.microsoft.com/l/x"}).status_code == 400
 

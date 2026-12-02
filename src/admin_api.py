@@ -7,6 +7,7 @@ mensajes que el bot publicó en un canal.
 """
 
 import logging
+import re
 
 from azure.core.exceptions import AzureError
 from fastapi import APIRouter, Request
@@ -41,6 +42,25 @@ class StorageSafeRoute(APIRoute):
                 )
 
         return handler
+
+
+_STATUS_IN_MESSAGE = re.compile(r"'([1-5][0-9]{2}) ")
+
+
+def http_status(exc: Exception) -> int | None:
+    """Código HTTP de un error del SDK de Teams, que usa httpx2 y puede
+    envolverlo según la versión: se busca en la respuesta, en el propio
+    error, en la causa y, por último, en el texto («Client error '404 …'»)."""
+    for err in (exc, exc.__cause__, exc.__context__):
+        if err is None:
+            continue
+        for obj in (getattr(err, "response", None), err):
+            for attr in ("status_code", "status"):
+                value = getattr(obj, attr, None)
+                if isinstance(value, int) and 100 <= value <= 599:
+                    return value
+    match = _STATUS_IN_MESSAGE.search(str(exc))
+    return int(match.group(1)) if match else None
 
 
 def build_admin_router(
@@ -394,11 +414,12 @@ def build_admin_router(
         try:
             await delete_message(ref.conversation_id, ref.message_id, channel.service_url)
         except Exception as exc:  # noqa: BLE001
-            # El SDK de Teams usa httpx2: se lee el estado de cualquier error
-            # HTTP con respuesta, sin depender de la librería que lo lanza.
-            status = getattr(getattr(exc, "response", None), "status_code", None)
-            if not isinstance(status, int):
-                logger.error("Error borrando un mensaje | mensaje=%s | %s", ref.message_id, type(exc).__name__)
+            status = http_status(exc)
+            if status is None:
+                logger.error(
+                    "Error borrando un mensaje | mensaje=%s | %s.%s",
+                    ref.message_id, type(exc).__module__, type(exc).__name__,
+                )
                 return JSONResponse(status_code=502, content={"error": "No fue posible contactar a Teams", **target})
             logger.warning(
                 "Teams rechazó borrar un mensaje | canal=%s | mensaje=%s | http=%s",
